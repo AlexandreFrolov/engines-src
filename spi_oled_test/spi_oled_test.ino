@@ -10,7 +10,8 @@
 #define TFT_SCK   12
 #define TFT_DC    13
 #define TFT_RST   14
-#define TFT_TAB   INITR_BLACKTAB   // если картинка смещена: INITR_144GREENTAB
+//#define TFT_TAB   INITR_BLACKTAB   // если картинка смещена: INITR_144GREENTAB
+#define TFT_TAB   INITR_144GREENTAB
 
 Adafruit_ST7735 tft(&SPI, TFT_CS, TFT_DC, TFT_RST);
 
