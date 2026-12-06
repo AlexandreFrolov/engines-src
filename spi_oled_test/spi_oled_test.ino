@@ -37,6 +37,14 @@ void scanI2C() {
   if (!found) Serial.println("  устройств нет — проверьте SDA/SCL и питание");
 }
 
+// Проверяет, отвечает ли устройство с заданным адресом на шине I2C.
+// Нужна потому, что Adafruit_SSD1306::begin() наличие дисплея не проверяет:
+// она возвращает false только при нехватке памяти под буфер кадра.
+bool i2cDevicePresent(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
+}
+
 void drawTftStatic() {
   tft.fillScreen(ST77XX_BLACK);
 
@@ -75,8 +83,15 @@ void setup() {
   Wire.setClock(400000);          // 400 кГц
   scanI2C();
 
-  oledOk = oled.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
-  if (oledOk) {
+  // Сначала проверяем, откликается ли дисплей на шине I2C,
+  // и только потом инициализируем драйвер.
+  if (!i2cDevicePresent(OLED_ADDR)) {
+    Serial.println("OLED: не найден по адресу 0x3C (попробуйте 0x3D)");
+  } else if (!oled.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
+    // Здесь false означает нехватку памяти под буфер кадра
+    Serial.println("OLED: не удалось выделить память под буфер");
+  } else {
+    oledOk = true;
     oled.clearDisplay();
     oled.setTextColor(SSD1306_WHITE);
     oled.setTextSize(2);
@@ -86,8 +101,6 @@ void setup() {
     oled.println("SSD1306 128x64");
     oled.display();
     Serial.println("OLED: init выполнен");
-  } else {
-    Serial.println("OLED: не найден по адресу 0x3C (попробуйте 0x3D)");
   }
 }
 
