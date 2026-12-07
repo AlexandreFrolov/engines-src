@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Живая визуализация YDLIDAR X2 / X2N по COM-порту.
+Живая визуализация YDLIDAR X2 / X2N по COM-порту с выделением границ комнаты.
 
 Установка:   pip install pyserial numpy matplotlib
 Запуск:      python lidar_view.py --port COM7 --range 8 --accum 5
@@ -22,6 +22,13 @@
   дальше N м - сколько точек отсечено по радиусу графика (--range)
   оборотов/с - скорость вращения
   ok/bad     - принятые пакеты / пакеты с ошибкой контрольной суммы
+
+Границы комнаты (красные линии):
+  Комната считается прямоугольной. По накопленным точкам подбирается угол
+  поворота прямоугольника (стены - самые длинные прямые участки), затем для
+  каждой из четырёх сторон ищется самая дальняя плотная линия точек.
+  Если для стороны недостаточно точек (например, стена не видна), она не рисуется.
+  Если найдены обе пары противоположных стен, в заголовке выводятся размеры комнаты.
 """
 import argparse
 import math
@@ -143,6 +150,110 @@ class Reader(threading.Thread):
         self.stop_event.set()
 
 
+# ---------------------------------------------------------------------------
+# Подбор прямоугольника комнаты
+# ---------------------------------------------------------------------------
+# Система координат: x - вправо (восток), y - вперёд (север).
+# Угол лидара phi отсчитывается от севера по часовой стрелке:
+#   x = r * sin(phi),  y = r * cos(phi),  phi = atan2(x, y)
+
+def best_angle(x, y, rmax, bin_m):
+    """
+    Угол поворота th (рад), при котором проекции точек на оси
+    u = (cos th, sin th) и v = (-sin th, cos th) дают самые острые пики,
+    то есть стены прямоугольника лежат вдоль этих осей.
+    """
+    nb = int(2 * rmax / bin_m) + 3
+
+    def score(th):
+        c, s = math.cos(th), math.sin(th)
+        total = 0.0
+        for p in (x * c + y * s, -x * s + y * c):
+            idx = ((p + rmax) / bin_m).astype(int)
+            idx = idx[(idx >= 0) & (idx < nb)]
+            h = np.bincount(idx, minlength=nb).astype(float)
+            total += float((h * h).sum())
+        return total
+
+    coarse = np.radians(np.arange(0, 90, 2.0))
+    best = max(coarse, key=score)
+    fine = best + np.radians(np.arange(-2.0, 2.01, 0.25))
+    return max(fine, key=score)
+
+
+def find_wall(d, bin_m, min_pts):
+    """
+    d - расстояния точек до лидара вдоль одной оси в одну сторону (> 0).
+    Возвращает расстояние до самой дальней плотной линии точек или None.
+    """
+    if d.size < min_pts:
+        return None
+    n = int(d.max() / bin_m) + 3
+    cnt = np.bincount((d / bin_m).astype(int), minlength=n).astype(float)
+    sm = np.convolve(cnt, np.ones(3), "same")  # устойчивость к слегка наклонной стене
+    thr = max(float(min_pts), 0.25 * sm.max())
+    idx = np.nonzero(sm >= thr)[0]
+    if idx.size == 0:
+        return None
+    k = int(idx[-1])
+    sel = d[(d >= (k - 1) * bin_m) & (d < (k + 2) * bin_m)]
+    return float(np.median(sel)) if sel.size else None
+
+
+def seg_to_polar(p0, p1, c, s, n=80):
+    """Отрезок в осях (u, v) -> точки (theta, r) для полярного графика."""
+    t = np.linspace(0.0, 1.0, n)
+    u = p0[0] + (p1[0] - p0[0]) * t
+    v = p0[1] + (p1[1] - p0[1]) * t
+    x = u * c - v * s
+    y = u * s + v * c
+    return np.arctan2(x, y), np.hypot(x, y)
+
+
+def fit_room(xy, rmax, bin_m=0.05, min_pts=10):
+    """
+    Подбирает прямоугольник по точкам xy (N x 2, метры).
+    Возвращает (список_сторон, ширина, длина, поворот_град); ширина/длина = None,
+    если не найдена пара противоположных стен. Или None, если точек мало.
+    """
+    if len(xy) < 30:
+        return None
+    x, y = xy[:, 0], xy[:, 1]
+    th = best_angle(x, y, rmax, bin_m)
+    c, s = math.cos(th), math.sin(th)
+    pu = x * c + y * s
+    pv = -x * s + y * c
+
+    u_hi = find_wall(pu[pu > 0], bin_m, min_pts)
+    u_lo = find_wall(-pu[pu < 0], bin_m, min_pts)
+    v_hi = find_wall(pv[pv > 0], bin_m, min_pts)
+    v_lo = find_wall(-pv[pv < 0], bin_m, min_pts)
+
+    # Протяжённость стен: найденная стена с другой стороны или край облака точек
+    lo_u, hi_u = np.percentile(pu, [1, 99])
+    lo_v, hi_v = np.percentile(pv, [1, 99])
+    u0 = -u_lo if u_lo is not None else lo_u
+    u1 = u_hi if u_hi is not None else hi_u
+    v0 = -v_lo if v_lo is not None else lo_v
+    v1 = v_hi if v_hi is not None else hi_v
+
+    sides = []
+    if u_hi is not None:
+        sides.append(seg_to_polar((u_hi, v0), (u_hi, v1), c, s))
+    if u_lo is not None:
+        sides.append(seg_to_polar((-u_lo, v0), (-u_lo, v1), c, s))
+    if v_hi is not None:
+        sides.append(seg_to_polar((u0, v_hi), (u1, v_hi), c, s))
+    if v_lo is not None:
+        sides.append(seg_to_polar((u0, -v_lo), (u1, -v_lo), c, s))
+
+    size_u = (u_hi + u_lo) if (u_hi is not None and u_lo is not None) else None
+    size_v = (v_hi + v_lo) if (v_hi is not None and v_lo is not None) else None
+    # направление оси u как азимут от севера по часовой стрелке, по модулю 90
+    bearing = (90.0 - math.degrees(th)) % 90.0
+    return sides, size_u, size_v, bearing
+
+
 def main():
     p = argparse.ArgumentParser(description="YDLIDAR X2/X2N viewer")
     p.add_argument("--port", default="COM7", help="COM-порт (по умолчанию COM7)")
@@ -152,6 +263,11 @@ def main():
                    help="минимальная дальность, м (всё ближе не рисуется, но считается)")
     p.add_argument("--accum", type=int, default=5,
                    help="сколько последних оборотов накладывать (1 = без накопления)")
+    p.add_argument("--no-room", action="store_true", help="не рисовать границы комнаты")
+    p.add_argument("--wall-bin", type=float, default=0.05,
+                   help="ширина ячейки при поиске стен, м (по умолчанию 0.05)")
+    p.add_argument("--wall-pts", type=int, default=10,
+                   help="минимум точек на стену (при --accum 1 лучше 5-6)")
     p.add_argument("--no-check", action="store_true", help="не проверять контрольную сумму пакетов")
     args = p.parse_args()
 
@@ -173,6 +289,7 @@ def main():
     ax.set_theta_direction(-1)       # по часовой стрелке, как в протоколе
     ax.set_rlim(0, args.range)
     sc = ax.scatter([], [], s=8)
+    wall_lines = [ax.plot([], [], color="red", linewidth=2, zorder=3)[0] for _ in range(4)]
     ax.set_title("Ожидание данных...")
 
     history = deque(maxlen=max(1, args.accum))
@@ -190,12 +307,33 @@ def main():
                 near = int(((dist > 0) & (dist < args.min_range * 1000)).sum())
                 m = (dist >= args.min_range * 1000) & (dist <= args.range * 1000)
                 history.append(np.c_[np.radians(ang[m]), dist[m] / 1000.0])
-                sc.set_offsets(np.vstack(history))
-                ax.set_title(
-                    f"точек: {int(m.sum())}  нулевых: {zero}  "
-                    f"ближе {args.min_range:g} м: {near}  дальше {args.range:g} м: {far}\n"
-                    f"оборотов/с: {hz:.1f}  пакетов ok/bad: {ok}/{bad}"
-                )
+                pts = np.vstack(history)
+                sc.set_offsets(pts)
+
+                room_line = "комната: нет данных"
+                sides = []
+                if not args.no_room:
+                    xy = np.c_[pts[:, 1] * np.sin(pts[:, 0]), pts[:, 1] * np.cos(pts[:, 0])]
+                    res = fit_room(xy, args.range, args.wall_bin, args.wall_pts)
+                    if res is not None:
+                        sides, size_u, size_v, bearing = res
+                        if size_u is not None and size_v is not None:
+                            room_line = (f"комната: {size_u:.2f} x {size_v:.2f} м, "
+                                         f"стены под {bearing:.0f}° к оси 0°")
+                        else:
+                            room_line = f"стен найдено: {len(sides)} из 4"
+                for i, line in enumerate(wall_lines):
+                    if i < len(sides):
+                        line.set_data(sides[i][0], sides[i][1])
+                    else:
+                        line.set_data([], [])
+
+                title = (f"точек: {int(m.sum())}  нулевых: {zero}  "
+                         f"ближе {args.min_range:g} м: {near}  дальше {args.range:g} м: {far}\n"
+                         f"оборотов/с: {hz:.1f}  пакетов ok/bad: {ok}/{bad}")
+                if not args.no_room:
+                    title += "\n" + room_line
+                ax.set_title(title)
             plt.pause(0.05)
     except KeyboardInterrupt:
         pass
