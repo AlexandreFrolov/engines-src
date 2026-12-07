@@ -3,7 +3,7 @@
 Живая визуализация YDLIDAR X2 / X2N по COM-порту.
 
 Установка:   pip install pyserial numpy matplotlib
-Запуск:      python lidar_view.py --port COM7
+Запуск:      python lidar_view.py --port COM7 --range 8 --accum 5
 Выход:       закройте окно или нажмите Ctrl+C
 
 Важно: мотор на адаптере включается сигналом DTR, поэтому скрипт
@@ -14,11 +14,19 @@
   угол  = (значение >> 1) / 64  градусов (FSA, LSA)
   дальность = Si / 4  мм (0 = нет измерения)
   CS = XOR 16-битных слов: 0x55AA, (LSN<<8 | CT), FSA, LSA, все Si
+
+Диагностика в заголовке графика:
+  точек      - сколько точек нарисовано в последнем обороте
+  нулевых    - сколько измерений лидар вернул как 0 (нет отражения)
+  дальше N м - сколько точек отсечено по радиусу графика (--range)
+  оборотов/с - скорость вращения
+  ok/bad     - принятые пакеты / пакеты с ошибкой контрольной суммы
 """
 import argparse
 import math
 import threading
 import time
+from collections import deque
 
 import numpy as np
 import serial
@@ -138,7 +146,9 @@ def main():
     p = argparse.ArgumentParser(description="YDLIDAR X2/X2N viewer")
     p.add_argument("--port", default="COM7", help="COM-порт (по умолчанию COM7)")
     p.add_argument("--baud", type=int, default=115200)
-    p.add_argument("--range", type=float, default=5.0, help="радиус графика, м")
+    p.add_argument("--range", type=float, default=8.0, help="радиус графика, м")
+    p.add_argument("--accum", type=int, default=5,
+                   help="сколько последних оборотов накладывать (1 = без накопления)")
     p.add_argument("--no-check", action="store_true", help="не проверять контрольную сумму пакетов")
     args = p.parse_args()
 
@@ -159,9 +169,10 @@ def main():
     ax.set_theta_zero_location("N")  # 0 градусов - вперёд
     ax.set_theta_direction(-1)       # по часовой стрелке, как в протоколе
     ax.set_rlim(0, args.range)
-    sc = ax.scatter([], [], s=4)
+    sc = ax.scatter([], [], s=8)
     ax.set_title("Ожидание данных...")
 
+    history = deque(maxlen=max(1, args.accum))
     last_rev = 0
     try:
         while plt.fignum_exists(fig.number):
@@ -171,10 +182,15 @@ def main():
             if latest is not None and revs != last_rev:
                 last_rev = revs
                 ang, dist = latest
+                zero = int((dist == 0).sum())
+                far = int((dist > args.range * 1000).sum())
                 m = (dist > 0) & (dist <= args.range * 1000)
-                sc.set_offsets(np.c_[np.radians(ang[m]), dist[m] / 1000.0])
-                ax.set_title(f"точек: {int(m.sum())}  оборотов/с: {hz:.1f}  "
-                             f"пакетов ok/bad: {ok}/{bad}")
+                history.append(np.c_[np.radians(ang[m]), dist[m] / 1000.0])
+                sc.set_offsets(np.vstack(history))
+                ax.set_title(
+                    f"точек: {int(m.sum())}  нулевых: {zero}  дальше {args.range:g} м: {far}\n"
+                    f"оборотов/с: {hz:.1f}  пакетов ok/bad: {ok}/{bad}"
+                )
             plt.pause(0.05)
     except KeyboardInterrupt:
         pass
