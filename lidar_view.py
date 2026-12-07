@@ -18,6 +18,7 @@
 Диагностика в заголовке графика:
   точек      - сколько точек нарисовано в последнем обороте
   нулевых    - сколько измерений лидар вернул как 0 (нет отражения)
+  ближе N м  - сколько точек ближе --min-range (корпус, провода, засветка)
   дальше N м - сколько точек отсечено по радиусу графика (--range)
   оборотов/с - скорость вращения
   ok/bad     - принятые пакеты / пакеты с ошибкой контрольной суммы
@@ -147,6 +148,8 @@ def main():
     p.add_argument("--port", default="COM7", help="COM-порт (по умолчанию COM7)")
     p.add_argument("--baud", type=int, default=115200)
     p.add_argument("--range", type=float, default=8.0, help="радиус графика, м")
+    p.add_argument("--min-range", type=float, default=0.15,
+                   help="минимальная дальность, м (всё ближе не рисуется, но считается)")
     p.add_argument("--accum", type=int, default=5,
                    help="сколько последних оборотов накладывать (1 = без накопления)")
     p.add_argument("--no-check", action="store_true", help="не проверять контрольную сумму пакетов")
@@ -184,11 +187,13 @@ def main():
                 ang, dist = latest
                 zero = int((dist == 0).sum())
                 far = int((dist > args.range * 1000).sum())
-                m = (dist > 0) & (dist <= args.range * 1000)
+                near = int(((dist > 0) & (dist < args.min_range * 1000)).sum())
+                m = (dist >= args.min_range * 1000) & (dist <= args.range * 1000)
                 history.append(np.c_[np.radians(ang[m]), dist[m] / 1000.0])
                 sc.set_offsets(np.vstack(history))
                 ax.set_title(
-                    f"точек: {int(m.sum())}  нулевых: {zero}  дальше {args.range:g} м: {far}\n"
+                    f"точек: {int(m.sum())}  нулевых: {zero}  "
+                    f"ближе {args.min_range:g} м: {near}  дальше {args.range:g} м: {far}\n"
                     f"оборотов/с: {hz:.1f}  пакетов ok/bad: {ok}/{bad}"
                 )
             plt.pause(0.05)
